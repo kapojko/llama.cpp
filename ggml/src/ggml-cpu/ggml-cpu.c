@@ -1310,12 +1310,18 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     }
 }
 
+#include "ptq1-fast.inc"
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
 
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
+
+    if (ptq1f_mul_mat(params, dst)) {
+        return;
+    }
 
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref) {
@@ -2957,6 +2963,9 @@ struct ggml_cplan ggml_graph_plan(
 
                         if (node->src[1]->type != vec_dot_type) {
                             cur = ggml_row_size(vec_dot_type, ggml_nelements(node->src[1]));
+                        }
+                        if (ptq1f_applies(node->src[0], node->src[1])) {
+                            cur = MAX(cur, ptq1f_wsize(node->src[0], node->src[1]));
                         }
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);

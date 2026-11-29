@@ -5,8 +5,14 @@ CPU kernels for `PTQ1_0` ternary weights, ported to build with **MSVC** on nativ
 
 - Base: `PrismML-Eng/llama.cpp` @ `e3de715222b2667c54a267441159a5729f11155e` (the SHA the openset patch set
   is written against).
-- Local branch: `ptq1-cpu` (in `D:\Github\llama-prism`), **uncommitted worktree** at the time of writing.
-- Status: builds, runs, **passes the correctness gate**, measured. Not upstreamed, not pushed anywhere.
+- Branch `ptq1-cpu`, two commits (`638c4bde9` kernels + port header, `0d8eb844d` the `mul_mat` hook), based
+  directly on `e3de715` (verified: `git rev-parse ptq1-cpu~2`). Worktree clean.
+- Pushed to `kapojko/llama.cpp`, branch `ptq1-cpu`. Note the fork's `parent` is **`ggml-org/llama.cpp`**, not
+  PrismML: `PrismML-Eng/llama.cpp` is itself a fork of `ggml-org/llama.cpp`, so both live in one fork network
+  and an account can only hold one fork of that network. The branch's base commit is a PrismML commit, which
+  is fine — commits are network-wide — but a PR *to `ggml-org`* would show PrismML's commits in the diff.
+  A PR to `PrismML-Eng/llama.cpp` is still possible (same root, compare across forks).
+- Status: builds, runs, **passes the correctness gate**, measured. Not upstreamed.
 - Context: this branch exists to answer one question — how much CPU inference speed do these kernels buy on a
   machine without AVX-512 (i7-12700H: AVX2 + AVX-VNNI). Results in §5.
 
@@ -152,8 +158,35 @@ box. Repack cost per process start: ~1 s (4B) / ~2 s (9B) / ~20-40 s (27B), and 
       with `enable_thinking:false` — Bonsai reasons by default, which otherwise dominates latency.
 - [ ] Optional: 27B with `--spec-type draft-mtp` (the `-mtp` file) to see whether speculation rescues the
       27B on CPU. Not a `psw` requirement.
-- [ ] Decide the destination: a public fork branch here, or an offer upstream to `opensetlabs/openset-llm`
-      (their kernels) / `PrismML-Eng/llama.cpp` (their type). Do not push without a licence/NOTICE review.
+- [ ] Decide the destination: the branch is parked on `kapojko/llama.cpp` as `ptq1-cpu`. An offer upstream is
+      open: to `opensetlabs/openset-llm` (their kernels) or `PrismML-Eng/llama.cpp` (their type). Do not push
+      or open anything without a licence/NOTICE review.
 - [ ] Linux build parity check (same 4 files + `0001`, `-DGGML_NATIVE=ON`).
-- [ ] Commit hygiene: the worktree is dirty; commit as two commits (vendored kernels, then the patch +
-      port header) so the `git diff` stays reviewable.
+- [x] Commit hygiene: two commits, reviewable separately (vendored kernels, then the patch + hook).
+
+## 8. The fork moved under us (2026-11-29, late)
+
+Our base `e3de715` is **1,485 commits behind** `PrismML-Eng/llama.cpp` branch `prism` HEAD (`43f31f4`,
+2026-11-27). Between the two, PrismML shipped their own SIMD kernels for this type:
+
+```
+30bc02218  ggml-cpu: AVX-512 VNNI and AVX2 vec_dot for PTQ1_0 x Q8_0 on x86 (#250, #392)
+29cddbe02  ggml-cpu: add NEON, AVX2, AVX and SSSE3 vec_dot for PQ1_0 (#255)
+```
+
+Measured on the same box, same models, same flags (`/arch:AVX2`, `-t 6`), worktree at `D:\Github\llama-head`:
+
+| Model | e3de715 stock CPU | e3de715 + these kernels | `prism` HEAD stock CPU |
+|---|---|---|---|
+| 4B prefill (`pp512`) | 11.87 | 80.41 | **20.68** |
+| 4B decode (`tg128`) | 8.75 | 24.45 | **14.50** |
+| 9B prefill (`pp256`) | 6.23 | 47.27 | **11.08** |
+| 9B decode (`tg64`) | 4.83 | 14.74 | **8.15** |
+
+So the multipliers in §5 are historical: against today's fork kernel the gain is **1.69× decode /
+3.9× prefill** (4B) and **1.81× / 4.3×** (9B), not 2.8-3.2×. Vulkan improved as well (4B `tg128`
+40.21 → 60.34, 9B 28.32 → 43.38), which puts the Arc at 2.5-2.9× the patched CPU.
+
+Consequence: rebase this branch onto `43f31f4` before drawing conclusions or offering anything upstream.
+The kernels themselves do not change; only the hook has to be re-ported (21 commits touched
+`ggml-cpu.c`, 24 touched `ops.cpp`, against 3+2 hunks of ours).
