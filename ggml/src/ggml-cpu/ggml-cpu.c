@@ -1312,6 +1312,17 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
 #include "ptq1-fast.inc"
 
+// PQ2_0 opt-in fast path (defined in repack.cpp, GGML_PQ2_REPACK_AVX2=1)
+#ifdef __cplusplus
+extern "C" {
+#endif
+bool   ggml_pq2_fast_applies(const struct ggml_tensor * src0, const struct ggml_tensor * src1);
+size_t ggml_pq2_fast_wsize(const struct ggml_tensor * src0, const struct ggml_tensor * src1);
+bool   ggml_pq2_fast_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+#ifdef __cplusplus
+}
+#endif
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1320,6 +1331,10 @@ void ggml_compute_forward_mul_mat(
     const struct ggml_tensor * src1 = dst->src[1];
 
     if (ptq1f_mul_mat(params, dst)) {
+        return;
+    }
+
+    if (ggml_pq2_fast_mul_mat(params, dst)) {
         return;
     }
 
@@ -2966,6 +2981,9 @@ struct ggml_cplan ggml_graph_plan(
                         }
                         if (ptq1f_applies(node->src[0], node->src[1])) {
                             cur = MAX(cur, ptq1f_wsize(node->src[0], node->src[1]));
+                        }
+                        if (ggml_pq2_fast_applies(node->src[0], node->src[1])) {
+                            cur = MAX(cur, ggml_pq2_fast_wsize(node->src[0], node->src[1]));
                         }
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);

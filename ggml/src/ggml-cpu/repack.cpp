@@ -15,6 +15,11 @@
 #include <cstring>
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
+#include <cstdlib>
+#include <mutex>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 
 #include "repack.h"
 
@@ -5553,6 +5558,21 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                 return &pq2_0_4x8_q8_0;
             }
         }
+#if defined(__AVX2__)
+        // opt-in AVX2 repack (GGML_PQ2_REPACK_AVX2=1); the kernels are bit-identical to vec_dot_pq2_0_q8_0
+        {
+            static int pq2_avx2_optin = -1;
+            if (pq2_avx2_optin < 0) {
+                const char * e = getenv("GGML_PQ2_REPACK_AVX2");
+                pq2_avx2_optin = (e && e[0] == '1') ? 1 : 0;
+            }
+            if (pq2_avx2_optin && ggml_cpu_has_avx2()) {
+                if (cur->ne[0] % QK_PQ2_0 == 0 && cur->ne[1] % 4 == 0) {
+                    return &pq2_0_4x8_q8_0;
+                }
+            }
+        }
+#endif
 #if defined(__aarch64__)
         // The NEON kernels are AArch64-only; elsewhere the generic version would be slower than vec_dot.
         if (ggml_cpu_has_neon()) {
@@ -5705,4 +5725,126 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
     };
 
     return &ggml_backend_cpu_buffer_type_repack;
+}
+
+// Opt-in PQ2_0 fast decode / small-batch path (GGML_PQ2_REPACK_AVX2=1). A direct mul_mat hook:
+// the repack buffer is not selected for Hadamard-folded models, so this repacks the weights to
+// block_pq2_0x4 once (cached by source pointer), quantizes activations with Q8_0's exact math and
+// runs the AVX2 repack gemv, bit-identical to ggml_vec_dot_pq2_0_q8_0. Only m == 1: for m >= 2 the
+// stock tiled GEMM shares weight reads across tokens and wins, so those fall through.
+#if defined(__AVX2__)
+
+#define PQ2F_MAXM 1
+
+struct pq2f_entry {
+    const void * src;
+    uint8_t    * packed;   // (rows/4)*nb block_pq2_0x4
+    int64_t      rows, k, nb;
+    pq2f_entry * next;
+};
+
+static pq2f_entry * pq2f_list = nullptr;
+static std::mutex   pq2f_mu;
+static int          pq2f_optin = -1;
+
+static bool pq2f_enabled(void) {
+    if (pq2f_optin < 0) {
+        const char * e = getenv("GGML_PQ2_REPACK_AVX2");
+        pq2f_optin = (e && e[0] == '1') ? 1 : 0;
+    }
+    return pq2f_optin == 1 && ggml_cpu_has_avx2();
+}
+
+static pq2f_entry * pq2f_lookup(const void * src) {
+    std::lock_guard<std::mutex> lock(pq2f_mu);
+    for (pq2f_entry * e = pq2f_list; e; e = e->next) {
+        if (e->src == src) return e;
+    }
+    return nullptr;
+}
+
+static void * pq2f_aligned_alloc(size_t n) {
+#if defined(_WIN32)
+    return _aligned_malloc(n, 64);
+#else
+    return aligned_alloc(64, n);
+#endif
+}
+
+#endif // __AVX2__
+
+extern "C" bool ggml_pq2_fast_applies(const struct ggml_tensor * src0, const struct ggml_tensor * src1) {
+#if defined(__AVX2__)
+    return src0->type == GGML_TYPE_PQ2_0 && src1->type == GGML_TYPE_F32 &&
+           src0->extra == nullptr &&
+           src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+           ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
+           src0->ne[0] % QK_PQ2_0 == 0 && src0->ne[1] % 4 == 0 &&
+           src1->ne[1] <= PQ2F_MAXM && pq2f_enabled();
+#else
+    GGML_UNUSED(src0); GGML_UNUSED(src1);
+    return false;
+#endif
+}
+
+extern "C" size_t ggml_pq2_fast_wsize(const struct ggml_tensor * src0, const struct ggml_tensor * src1) {
+#if defined(__AVX2__)
+    return ggml_row_size(GGML_TYPE_Q8_0, src0->ne[0]) * (size_t) src1->ne[1] + 64;
+#else
+    GGML_UNUSED(src0); GGML_UNUSED(src1);
+    return 0;
+#endif
+}
+
+extern "C" bool ggml_pq2_fast_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+#if defined(__AVX2__)
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    if (!ggml_pq2_fast_applies(src0, src1)) return false;
+
+    const int ith = params->ith, nth = params->nth;
+    const int64_t k = src0->ne[0], rows = src0->ne[1], m = src1->ne[1];
+    const int64_t nb = k / QK_PQ2_0;
+
+    pq2f_entry * e = pq2f_lookup(src0->data);
+    if (!e) {
+        ggml_barrier(params->threadpool);
+        if (ith == 0) {
+            e = new pq2f_entry();
+            e->src = src0->data; e->rows = rows; e->k = k; e->nb = nb;
+            e->packed = (uint8_t *) pq2f_aligned_alloc((size_t) (rows / 4) * nb * sizeof(block_pq2_0x4));
+            const block_pq2_0 * src = (const block_pq2_0 *) src0->data;
+            block_pq2_0x4 * dst4 = (block_pq2_0x4 *) e->packed;
+            for (int64_t b = 0; b < rows; b += 4) {
+                for (int64_t x = 0; x < nb; x++) {
+                    block_pq2_0 tmp[4];
+                    for (int i = 0; i < 4; i++) tmp[i] = src[(b + i) * nb + x];
+                    dst4[(b / 4) * nb + x] = make_block_pq2_0x4(tmp, 8);
+                }
+            }
+            std::lock_guard<std::mutex> lock(pq2f_mu);
+            e->next = pq2f_list; pq2f_list = e;
+        }
+        ggml_barrier(params->threadpool);
+        e = pq2f_lookup(src0->data);
+    }
+
+    const size_t row_size = ggml_row_size(GGML_TYPE_Q8_0, k);
+    uint8_t * wdata = (uint8_t *) params->wdata;
+    ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+    for (int64_t t = ith; t < m; t += nth) {
+        from_float((const float *) ((const char *) src1->data + t * src1->nb[1]), wdata + t * row_size, k);
+    }
+    ggml_barrier(params->threadpool);
+
+    float * out = (float *) dst->data;
+    const int64_t ld = dst->nb[1] / sizeof(float);
+    for (int64_t t = ith; t < m; t += nth) {
+        ggml_gemv_pq2_0_4x8_q8_0(k, out + t * ld, ld, e->packed, wdata + t * row_size, 1, rows);
+    }
+    return true;
+#else
+    GGML_UNUSED(params); GGML_UNUSED(dst);
+    return false;
+#endif
 }

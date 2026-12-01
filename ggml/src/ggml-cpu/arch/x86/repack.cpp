@@ -6861,6 +6861,20 @@ void ggml_gemm_q1_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     ggml_gemm_q1_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
 }
 
+#if defined(__AVX2__)
+// PQ2_0 AVX2 repack helpers. Codes are unsigned {0..3}, activations signed int8 permuted to code
+// order. pq2a_dot_flush reproduces one 32-value sub-block of ggml_vec_dot_pq2_0_q8_0 exactly:
+// (dot(codes,q) - dot(ones,q)) scaled by the q8_0 block scale, accumulated in fp32.
+static inline __m256 pq2a_dot_flush(__m256 ab, const __m256i codes, const __m256i qyp, const __m256i sq, const __m256 d1) {
+    const __m256i s = _mm256_sub_epi32(mul_sum_us8_pairs_acc_int32x8(_mm256_setzero_si256(), codes, qyp), sq);
+    return _mm256_fmadd_ps(d1, _mm256_cvtepi32_ps(s), ab);
+}
+
+static inline __m256i pq2a_unpack(int64_t xq, const __m256i shifts, const __m256i mask3) {
+    return _mm256_and_si256(_mm256_srlv_epi64(_mm256_set1_epi64x(xq), shifts), mask3);
+}
+#endif
+
 void ggml_gemv_pq2_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VNNI__)
     {
@@ -6929,7 +6943,90 @@ void ggml_gemv_pq2_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
         }
         return;
     }
-#endif // AVX512 VNNI
+#elif defined(__AVX2__)
+    {
+        const int qk = QK_PQ2_0;
+        const int nb = n / qk;
+        const int nk = nb * (qk / QK8_0);
+
+        assert(nr == 1);
+        assert(n % qk == 0);
+        assert(nc % 4 == 0);
+        UNUSED(bs);
+
+        const block_q8_0 * GGML_RESTRICT a_ptr = (const block_q8_0 *) vy;
+
+        const __m256i qy_shuf = _mm256_setr_epi8(0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15,
+                                                 0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15);
+        const __m256i qy_perm = _mm256_setr_epi32(0,4,1,5,2,6,3,7);
+        const __m256i ones_8  = _mm256_set1_epi8(1);
+        const __m256i shifts  = _mm256_setr_epi64x(0, 2, 4, 6);
+        const __m256i mask3   = _mm256_set1_epi8(3);
+
+        // hoist the activation permute, per-sub-block lane sums of q and scales once per call
+        static thread_local std::vector<uint8_t> scratch;
+        scratch.resize((size_t) n + (size_t) nk * 32 + (size_t) nk * sizeof(float));
+        uint8_t * yperm = scratch.data();
+        uint8_t * sqp   = yperm + n;
+        float   * d1v   = (float *) (sqp + (size_t) nk * 32);
+
+        for (int l = 0; l < nb; l++) {
+            for (int k = 0; k < qk / QK8_0; ++k) {
+                const int kb = l * (qk / QK8_0) + k;
+                const block_q8_0 * a_blk = a_ptr + kb;
+                const __m256i qy  = _mm256_loadu_si256((const __m256i *) a_blk->qs);
+                const __m256i qyp = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(qy, qy_shuf), qy_perm);
+                _mm256_storeu_si256((__m256i *) (yperm + (size_t) kb * 32), qyp);
+                _mm256_storeu_si256((__m256i *) (sqp + (size_t) kb * 32),
+                                    mul_sum_us8_pairs_acc_int32x8(_mm256_setzero_si256(), ones_8, qyp));
+                d1v[kb] = GGML_CPU_FP16_TO_FP32(a_blk->d);
+            }
+        }
+
+        for (int x = 0; x < nc / 4; x++) {
+            const block_pq2_0x4 * GGML_RESTRICT b_ptr = (const block_pq2_0x4 *) vx + (x * nb);
+
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+            __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+
+            for (int l = 0; l < nb; l++) {
+                alignas(16) float d0f[4];
+                _mm_storeu_ps(d0f, _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) b_ptr[l].d)));
+                __m256 ab0 = _mm256_setzero_ps(), ab1 = _mm256_setzero_ps();
+                __m256 ab2 = _mm256_setzero_ps(), ab3 = _mm256_setzero_ps();
+
+                for (int k = 0; k < qk / QK8_0; ++k) {
+                    const int kb = l * (qk / QK8_0) + k;
+                    const __m256i qyp = _mm256_loadu_si256((const __m256i *) (yperm + (size_t) kb * 32));
+                    const __m256i sq  = _mm256_loadu_si256((const __m256i *) (sqp + (size_t) kb * 32));
+                    const __m256  d1  = _mm256_set1_ps(d1v[kb]);
+
+                    int64_t xq0, xq1, xq2, xq3;
+                    memcpy(&xq0, &b_ptr[l].qs[k * 32 + 0 * 8], sizeof(xq0));
+                    memcpy(&xq1, &b_ptr[l].qs[k * 32 + 1 * 8], sizeof(xq1));
+                    memcpy(&xq2, &b_ptr[l].qs[k * 32 + 2 * 8], sizeof(xq2));
+                    memcpy(&xq3, &b_ptr[l].qs[k * 32 + 3 * 8], sizeof(xq3));
+
+                    ab0 = pq2a_dot_flush(ab0, pq2a_unpack(xq0, shifts, mask3), qyp, sq, d1);
+                    ab1 = pq2a_dot_flush(ab1, pq2a_unpack(xq1, shifts, mask3), qyp, sq, d1);
+                    ab2 = pq2a_dot_flush(ab2, pq2a_unpack(xq2, shifts, mask3), qyp, sq, d1);
+                    ab3 = pq2a_dot_flush(ab3, pq2a_unpack(xq3, shifts, mask3), qyp, sq, d1);
+                }
+
+                acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0f[0]), ab0, acc0);
+                acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d0f[1]), ab1, acc1);
+                acc2 = _mm256_fmadd_ps(_mm256_set1_ps(d0f[2]), ab2, acc2);
+                acc3 = _mm256_fmadd_ps(_mm256_set1_ps(d0f[3]), ab3, acc3);
+            }
+
+            s[x * 4 + 0] = __q1_0_hsum_ps_avx2(acc0);
+            s[x * 4 + 1] = __q1_0_hsum_ps_avx2(acc1);
+            s[x * 4 + 2] = __q1_0_hsum_ps_avx2(acc2);
+            s[x * 4 + 3] = __q1_0_hsum_ps_avx2(acc3);
+        }
+        return;
+    }
+#endif // AVX512 VNNI / AVX2
 
     ggml_gemv_pq2_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
 }
@@ -7056,7 +7153,99 @@ void ggml_gemm_pq2_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
         }
         return;
     }
-#endif // AVX512 VNNI
+#elif defined(__AVX2__)
+    {
+        const int qk = QK_PQ2_0;
+        const int nb = n / qk;
+        const int nk = nb * (qk / QK8_0);
+
+        assert(n % qk == 0);
+        assert(nr % 4 == 0);
+        assert(nc % 4 == 0);
+
+        const __m256i qy_shuf = _mm256_setr_epi8(0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15,
+                                                 0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15);
+        const __m256i qy_perm = _mm256_setr_epi32(0,4,1,5,2,6,3,7);
+        const __m256i ones_8  = _mm256_set1_epi8(1);
+        const __m256i shifts  = _mm256_setr_epi64x(0, 2, 4, 6);
+        const __m256i mask3   = _mm256_set1_epi8(3);
+
+        // scratch for a group of 4 activation rows: permuted q (4*n), lane sums and scales (4*nk)
+        static thread_local std::vector<uint8_t> scratch;
+        scratch.resize(4 * (size_t) n + 4 * (size_t) nk * 32 + 4 * (size_t) nk * sizeof(float));
+        uint8_t * yperm = scratch.data();
+        uint8_t * sqp   = yperm + 4 * (size_t) n;
+        float   * d1v   = (float *) (sqp + 4 * (size_t) nk * 32);
+
+        for (int y = 0; y < nr / 4; y++) {
+            const block_q8_0x4 * GGML_RESTRICT a_ptr = (const block_q8_0x4 *) vy + (4 * y * nb);
+
+            // de-interleave + permute the 4 rows, hoist lane sums of q and scales
+            for (int l = 0; l < nb; l++) {
+                for (int k = 0; k < qk / QK8_0; ++k) {
+                    const block_q8_0x4 * a_blk = a_ptr + (4 * l + k);
+                    const int kb = l * (qk / QK8_0) + k;
+                    for (int m = 0; m < 4; ++m) {
+                        const __m128i c0 = _mm_loadl_epi64((const __m128i *) (a_blk->qs + 0 * 32 + m * 8));
+                        const __m128i c1 = _mm_loadl_epi64((const __m128i *) (a_blk->qs + 1 * 32 + m * 8));
+                        const __m128i c2 = _mm_loadl_epi64((const __m128i *) (a_blk->qs + 2 * 32 + m * 8));
+                        const __m128i c3 = _mm_loadl_epi64((const __m128i *) (a_blk->qs + 3 * 32 + m * 8));
+                        const __m256i ym  = _mm256_set_m128i(_mm_unpacklo_epi64(c2, c3), _mm_unpacklo_epi64(c0, c1));
+                        const __m256i qyp = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(ym, qy_shuf), qy_perm);
+                        _mm256_storeu_si256((__m256i *) (yperm + (size_t) m * n + (size_t) kb * 32), qyp);
+                        _mm256_storeu_si256((__m256i *) (sqp + ((size_t) m * nk + kb) * 32),
+                                            mul_sum_us8_pairs_acc_int32x8(_mm256_setzero_si256(), ones_8, qyp));
+                        d1v[(size_t) m * nk + kb] = GGML_CPU_FP16_TO_FP32(a_blk->d[m]);
+                    }
+                }
+            }
+
+            for (int x = 0; x < nc / 4; x++) {
+                const block_pq2_0x4 * GGML_RESTRICT b_ptr = (const block_pq2_0x4 *) vx + (x * nb);
+
+                // one weight column j against the 4 activation rows; codes decoded once per (l,k)
+                for (int j = 0; j < 4; ++j) {
+                    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+                    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+
+                    for (int l = 0; l < nb; l++) {
+                        const float d0 = GGML_CPU_FP16_TO_FP32(b_ptr[l].d[j]);
+                        __m256 ab0 = _mm256_setzero_ps(), ab1 = _mm256_setzero_ps();
+                        __m256 ab2 = _mm256_setzero_ps(), ab3 = _mm256_setzero_ps();
+
+                        for (int k = 0; k < qk / QK8_0; ++k) {
+                            const int kb = l * (qk / QK8_0) + k;
+                            const size_t o = (size_t) kb * 32;
+                            int64_t xq;
+                            memcpy(&xq, &b_ptr[l].qs[k * 32 + j * 8], sizeof(xq));
+                            const __m256i codes = pq2a_unpack(xq, shifts, mask3);
+
+                            ab0 = pq2a_dot_flush(ab0, codes, _mm256_loadu_si256((const __m256i *) (yperm + 0 * (size_t) n + o)),
+                                                 _mm256_loadu_si256((const __m256i *) (sqp + (0 * (size_t) nk + kb) * 32)), _mm256_set1_ps(d1v[0 * (size_t) nk + kb]));
+                            ab1 = pq2a_dot_flush(ab1, codes, _mm256_loadu_si256((const __m256i *) (yperm + 1 * (size_t) n + o)),
+                                                 _mm256_loadu_si256((const __m256i *) (sqp + (1 * (size_t) nk + kb) * 32)), _mm256_set1_ps(d1v[1 * (size_t) nk + kb]));
+                            ab2 = pq2a_dot_flush(ab2, codes, _mm256_loadu_si256((const __m256i *) (yperm + 2 * (size_t) n + o)),
+                                                 _mm256_loadu_si256((const __m256i *) (sqp + (2 * (size_t) nk + kb) * 32)), _mm256_set1_ps(d1v[2 * (size_t) nk + kb]));
+                            ab3 = pq2a_dot_flush(ab3, codes, _mm256_loadu_si256((const __m256i *) (yperm + 3 * (size_t) n + o)),
+                                                 _mm256_loadu_si256((const __m256i *) (sqp + (3 * (size_t) nk + kb) * 32)), _mm256_set1_ps(d1v[3 * (size_t) nk + kb]));
+                        }
+
+                        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0), ab0, acc0);
+                        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d0), ab1, acc1);
+                        acc2 = _mm256_fmadd_ps(_mm256_set1_ps(d0), ab2, acc2);
+                        acc3 = _mm256_fmadd_ps(_mm256_set1_ps(d0), ab3, acc3);
+                    }
+
+                    s[(y * 4 + 0) * bs + x * 4 + j] = __q1_0_hsum_ps_avx2(acc0);
+                    s[(y * 4 + 1) * bs + x * 4 + j] = __q1_0_hsum_ps_avx2(acc1);
+                    s[(y * 4 + 2) * bs + x * 4 + j] = __q1_0_hsum_ps_avx2(acc2);
+                    s[(y * 4 + 3) * bs + x * 4 + j] = __q1_0_hsum_ps_avx2(acc3);
+                }
+            }
+        }
+        return;
+    }
+#endif // AVX512 VNNI / AVX2
 
     ggml_gemm_pq2_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
 }
