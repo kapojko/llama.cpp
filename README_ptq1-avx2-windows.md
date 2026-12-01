@@ -168,6 +168,12 @@ on decode by 2.5-3.0x; these kernels do not close that gap. Repack cost per proc
       (+36%, the hybrid graph has m=1 PQ2 matmuls in prefill too). Decode gain is small because the 5900X
       is bandwidth-bound; the prefill gain is the m=1 recurrent projections. Raw logs: `bench-logs/p2-*`,
       `p3-*`. The AVX2 gemm + repack-buffer gate are kept for plain (non-Hadamard) PQ2_0 models.
+      LIMITATION: the fast path is for CPU-ONLY builds (`-DGGML_VULKAN=OFF`). In a Vulkan build it
+      REGRESSES decode (4B tg64 22.8 -> 5.9 with `-ngl 0`): the hook's `ggml_barrier` calls stall the
+      Vulkan backend's async graph execution. Keep `GGML_PQ2_REPACK_AVX2` off in any Vulkan build. A
+      barrier-free rewrite was tried and dropped (commit reset): it did not restore Vulkan speed and
+      added complexity/side effects to the CPU path that was already fine. Smaller patch wins; the
+      CPU-only hook stays as-is pending the cross-machine check below.
 - [ ] Verify the PQ2_0 opt-in hook on the laptop (12700H) and other fleet machines: is decode there
       compute-bound (bigger gain) or bandwidth-bound (small, like the 5900X)? Re-run the p2/p3 A/B.
 - [ ] Optional: a small-batch (m=2..8) PQ2_0 gemm that shares weight reads, to accelerate MTP verify
